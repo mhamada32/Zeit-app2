@@ -2,7 +2,7 @@ name: Build Zeit Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
@@ -12,10 +12,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project if uploaded as zip
+      # `flutter pub get` must run in the folder that contains pubspec.yaml.
+      # You upload the project as a zip, and GitHub does NOT unzip it on
+      # its own — so this step unzips it first, then finds the project.
+      # It works with: files at the repo root, a zeit_flutter_app/
+      # subfolder, or a *.zip file uploaded to the repo root.
+      - name: Locate Flutter project
+        id: project
         run: |
-          if ls *.zip 1> /dev/null 2>&1; then
-            unzip -o *.zip -d .
+          ls -la
+          if [ -f pubspec.yaml ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -f zeit_flutter_app/pubspec.yaml ]; then
+            echo "dir=zeit_flutter_app" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Unzipping $ZIP ..."
+            unzip -o -q "$ZIP"
+            ls -la
+          fi
+          if [ -f pubspec.yaml ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f zeit_flutter_app/pubspec.yaml ]; then
+            echo "dir=zeit_flutter_app" >> "$GITHUB_OUTPUT"
+          else
+            FOUND=$(find . -maxdepth 3 -name "pubspec.yaml" -not -path "./.git/*" | head -n 1)
+            if [ -n "$FOUND" ]; then
+              echo "dir=$(dirname "$FOUND")" >> "$GITHUB_OUTPUT"
+            else
+              echo "ERROR: no pubspec.yaml found, even after unzipping. Upload the project zip to the repo root."
+              exit 1
+            fi
           fi
 
       - name: Set up Java 17
@@ -24,57 +55,23 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Flutter 3.29.3
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.29.3'
           channel: 'stable'
           cache: true
 
-      - name: Prepare Android project
-        run: |
-          sed -i '/flutter_local_notifications/d' pubspec.yaml
-          sed -i 's/intl: .*/intl: any/' pubspec.yaml
-          sed -i 's/Icons.paintbrush/Icons.brush/g' lib/screens/home_screen.dart
-          python3 - << 'PY'
-          p = "lib/screens/home_screen.dart"
-          t = open(p, encoding="utf-8").read()
-          t = t.replace("app.logsForCar(car.id, category: 'engine').firstOrNull", "(app.logsForCar(car.id, category: 'engine').isEmpty ? null : app.logsForCar(car.id, category: 'engine').first)")
-          t = t.replace("app.logsForCar(car.id, category: 'gearbox').firstOrNull", "(app.logsForCar(car.id, category: 'gearbox').isEmpty ? null : app.logsForCar(car.id, category: 'gearbox').first)")
-          open(p, "w", encoding="utf-8").write(t)
-          PY
-          flutter create . --org com.dr_mohamed_hamada --project-name zeit_app --platforms=android
-          sed -i 's/android:label="[^"]*"/android:label="زيت"/' android/app/src/main/AndroidManifest.xml
-          python3 - << 'PY'
-          import os, re
-          p = "android/app/src/main/AndroidManifest.xml"
-          txt = open(p, encoding="utf-8").read()
-          perms = '    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />\n'
-          if "android.permission.CAMERA" not in txt:
-              txt = txt.replace("<application", perms + "    <application", 1)
-              open(p, "w", encoding="utf-8").write(txt)
+      - name: Install dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter pub get
 
-          for gfile in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
-              if os.path.exists(gfile):
-                  g = open(gfile, encoding="utf-8").read()
-                  if gfile.endswith(".kts"):
-                      g = re.sub(r'minSdk\s*=\s*[^\n]+', 'minSdk = 23', g)
-                      g = g.replace("release {", "release {\n            isMinifyEnabled = false\n            isShrinkResources = false", 1)
-                  else:
-                      g = re.sub(r'minSdk\s*=?\s*[^\n]+', 'minSdk = 23', g)
-                      g = g.replace("release {", "release {\n            minifyEnabled false\n            shrinkResources false", 1)
-                  open(gfile, "w", encoding="utf-8").write(g)
-          PY
+      - name: Build Release APK
+        # arm64 only — recent phones only, much smaller APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter build apk --release --target-platform android-arm64
 
-      - name: Install packages and build split APKs
-        run: |
-          flutter pub get
-          flutter build apk --release --split-per-abi
-
-      - name: Upload Zeit Split APKs
+      - name: Upload Zeit APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Zeit-App-APK-Split
-          path: |
-            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          name: Zeit-App-APK
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
